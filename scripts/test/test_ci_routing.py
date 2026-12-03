@@ -326,6 +326,7 @@ class PlannerContractTests(unittest.TestCase):
             "repository-owner: ${{ github.repository_owner }}",
             "head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}",
             "base-ref: ${{ github.base_ref }}",
+            "git-ref: ${{ github.ref }}",
             "since-ref: ${{ steps.since.outputs.since_ref }}",
         ):
             with self.subTest(fragment=fragment):
@@ -334,6 +335,7 @@ class PlannerContractTests(unittest.TestCase):
             '--repository-owner "$REPOSITORY_OWNER"',
             'args+=(--head-repository "$HEAD_REPOSITORY")',
             'args+=(--base-ref "$BASE_REF")',
+            'args+=(--git-ref "$GIT_REF")',
             'args+=(--since-ref "$SINCE_REF")',
             'args+=(--summary-file "$GITHUB_STEP_SUMMARY")',
         ):
@@ -560,6 +562,8 @@ class MatrixParallelismTests(unittest.TestCase):
                 needs = mapping_block(job, "needs", 4)
                 self.assertIn("- plan_ci", needs)
                 self.assertIn("- static_checks", needs)
+                condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
+                self.assertRegex(condition, r"^\s*!cancelled\(\)\s*&&")
 
         reusable_workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         strategy = mapping_block(reusable_workflow, "strategy", 4)
