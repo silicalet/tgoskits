@@ -89,8 +89,10 @@ fn cancellation_is_deferred() {
     let mut tokens = Some((prepared, staged.stage().unwrap(), last_token));
     let done = Arc::new(AtomicBool::new(false));
     let irq_done = Arc::clone(&done);
-    // SAFETY: dropping creation tokens only publishes preallocated nodes. The
-    // timer service owns callback destruction; this callback never blocks.
+    // SAFETY: dropping creation tokens only publishes preallocated cancellation
+    // nodes and transfers one core clone to the task-context reaper; it does
+    // not allocate, block, or perform final destruction here. The timer service
+    // owns callback destruction.
     let callback = unsafe {
         HardKernelTimerCallback::new(Box::new(move |_| {
             drop(tokens.take());

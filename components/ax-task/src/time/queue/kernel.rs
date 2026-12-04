@@ -31,6 +31,13 @@ pub type HardRestartableKernelTimerCallback =
 /// timer base invokes it without allocating, freeing, sleeping, performing a
 /// registry lookup, or holding the deadline-base lock. Completion is moved to
 /// `ktimers/%u` before the callback payload can be dropped.
+///
+/// # Hard IRQ requirements
+///
+/// Every invocation must be bounded, non-panicking, allocation-free and valid
+/// in hard IRQ context. It must use only IRQ-safe synchronization and prebound
+/// capabilities; it may not sleep, perform registry lookup, or invoke an
+/// untyped external callback.
 pub struct HardKernelTimerCallback {
     callback: HardRestartableKernelTimerCallback,
 }
@@ -40,10 +47,28 @@ impl HardKernelTimerCallback {
     ///
     /// # Safety
     ///
-    /// Every invocation must be bounded, non-panicking, allocation-free and
-    /// valid in hard IRQ context. It must use only IRQ-safe synchronization
-    /// and prebound capabilities; it may not sleep, perform registry lookup,
-    /// invoke an untyped external callback, or clone/drop owning references.
+    /// Every invocation must satisfy the hard-IRQ requirements documented on
+    /// [`HardKernelTimerCallback`]. The callback may perform only these
+    /// prebound owning-reference and scheduler-state operations:
+    ///
+    /// - clone a prebound owning reference and transfer the clone to an
+    ///   already preallocated, IRQ-safe queue, inbox, or runqueue whose
+    ///   ownership protocol has explicit reclamation responsibility outside
+    ///   the callback; the callback is not the clone's final destructor;
+    /// - decrement a non-final owning reference while another owner retains
+    ///   the value at that point; that owner need not outlive the callback;
+    /// - run a prebound owning value's destructor only for a transfer into an
+    ///   already preallocated, IRQ-safe reclamation queue or inbox (currently
+    ///   the deferred-cancellation inbox and the runqueue wake path). Its
+    ///   effects must be limited to that non-allocating transfer plus
+    ///   non-final reference decrements; it must not perform any other
+    ///   final-owned cleanup;
+    /// - read the target's published scheduling policy and IRQ-safe runqueue
+    ///   state inside the prebound wake transaction.
+    ///
+    /// The callback must not allocate or free memory, run a destructor body
+    /// that performs final destruction or deallocation, or perform any other
+    /// final-owned cleanup in hard IRQ.
     pub unsafe fn new(callback: HardRestartableKernelTimerCallback) -> Self {
         Self { callback }
     }
