@@ -28,6 +28,10 @@ use ax_std::os::arceos::{
     },
 };
 
+// A missing notification must fail the controller's 5 s progress check before
+// the peer can make the same progress by rechecking state at its deadline.
+const WAKE_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn wait_until(mut condition: impl FnMut() -> bool, message: &'static str) -> crate::TestResult {
     let started = Instant::now();
     while !condition() {
@@ -174,13 +178,20 @@ fn entry_read_below_trigger() -> crate::TestResult {
         2
     );
     let mut out = [0u8; 8];
+    let reader = current_thread_handle().unwrap();
+    let parks = reader.park_count_for_test();
     assert_eq!(
         consumer
-            .recv_timeout(&mut out, Duration::ZERO)
+            .recv_timeout(&mut out, Duration::from_secs(2))
             .map_err(|_| "entry read must succeed")?,
         2
     );
     assert_eq!(&out[..2], b"ab");
+    assert_eq!(
+        reader.park_count_for_test(),
+        parks,
+        "an entry read below the trigger must not park"
+    );
     println!("task_stream_buffer: entry read below trigger OK");
     Ok(())
 }
@@ -249,11 +260,11 @@ fn send_request_larger_than_capacity() -> crate::TestResult {
             // Retrying must block normally, with the original bytes intact.
             fail_next_park_timer_registration();
             assert_eq!(
-                producer.send_timeout(b"abcdefg", Duration::from_secs(3)),
+                producer.send_timeout(b"abcdefg", WAKE_TEST_TIMEOUT),
                 Err(StreamSendError::Task(TaskError::TimerCapacity))
             );
             let n = producer
-                .send_timeout(b"abcdefg", Duration::from_secs(3))
+                .send_timeout(b"abcdefg", WAKE_TEST_TIMEOUT)
                 .expect("a free capacity must satisfy the request");
             SENT.store(n, Ordering::Release);
         })
@@ -332,20 +343,20 @@ fn deadline_partial_accept_without_rebase() -> crate::TestResult {
     // byte cannot hold the three-byte request, so it must rewait on the
     // original deadline.
     let mut one = [0u8; 1];
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        consumer
-            .try_recv(&mut one)
-            .map_err(|_| "receive must succeed")?,
-        1
-    );
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        consumer
-            .try_recv(&mut one)
-            .map_err(|_| "receive must succeed")?,
-        1
-    );
+    for _ in 0..2 {
+        let parks = worker.park_count_for_test();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            consumer
+                .try_recv(&mut one)
+                .map_err(|_| "receive must succeed")?,
+            1
+        );
+        wait_until(
+            || worker.park_count_for_test() > parks && worker.state() == ThreadState::Blocked,
+            "the writer must rewait after a partial release of space",
+        )?;
+    }
     wait_until(
         || RESULT.load(Ordering::Acquire) != usize::MAX,
         "writer must complete at its deadline",
@@ -426,7 +437,7 @@ fn close_tail_and_termination() -> crate::TestResult {
             let mut consumer = consumer;
             let mut out = [0u8; 8];
             let n = consumer
-                .recv_timeout(&mut out, Duration::from_secs(2))
+                .recv_timeout(&mut out, WAKE_TEST_TIMEOUT)
                 .expect("the close must deliver the below-trigger tail");
             assert_eq!(n, 2);
             assert_eq!(&out[..2], b"ab");
@@ -470,7 +481,7 @@ fn close_tail_and_termination() -> crate::TestResult {
     );
     let writer = ax_std::os::arceos::thread::builder(String::from("stream-close-send"))
         .spawn(move || {
-            match producer.send_timeout(b"x", Duration::from_secs(2)) {
+            match producer.send_timeout(b"x", WAKE_TEST_TIMEOUT) {
                 Err(StreamSendError::Closed) => {}
                 other => panic!("a consumer close must reject new bytes, got {other:?}"),
             }
@@ -532,7 +543,10 @@ fn owner_is_fixed_after_wait() -> crate::TestResult {
     let worker = ax_std::os::arceos::thread::builder(String::from("stream-other-owner"))
         .spawn(move || {
             let mut first = [0; 1];
-            assert_eq!(consumer.recv_timeout(&mut first, Duration::ZERO), Ok(1));
+            assert_eq!(
+                consumer.recv_timeout(&mut first, Duration::from_secs(1)),
+                Ok(1)
+            );
             assert_eq!(first, *b"a");
             assert_eq!(
                 consumer.recv_timeout(&mut first, Duration::from_secs(1)),

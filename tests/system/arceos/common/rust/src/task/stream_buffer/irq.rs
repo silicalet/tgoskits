@@ -5,7 +5,7 @@ use std::{
     hint::spin_loop,
     string::String,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -40,7 +40,12 @@ pub(super) fn run() -> crate::TestResult {
     irq_busy_outcome()?;
     blocking_entries_reject_hard_irq_context()?;
     in_flight_registration()?;
-    in_flight_close_and_reclaim()
+    // Repeat in one boot so a stale timer handle cannot pass unnoticed.
+    for round in 1..=2 {
+        in_flight_close_and_reclaim()?;
+        println!("task_stream_buffer: in-flight close and reclaim OK round={round}");
+    }
+    Ok(())
 }
 
 const OUTCOME_BUSY: i32 = -1;
@@ -474,8 +479,6 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
     static DROPPED: AtomicBool = AtomicBool::new(false);
     static DROPPED_IN_TASK: AtomicBool = AtomicBool::new(false);
     static DROPPED_WHILE_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static TIMER_HANDLE: OnceLock<HardKernelTimerHandle> = OnceLock::new();
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
     static FIRST_DISARMED: AtomicBool = AtomicBool::new(false);
     CALLBACK_ACTIVE.store(false, Ordering::Release);
     RELEASE.store(false, Ordering::Release);
@@ -483,7 +486,6 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
     DROPPED.store(false, Ordering::Release);
     DROPPED_IN_TASK.store(false, Ordering::Release);
     DROPPED_WHILE_ACTIVE.store(false, Ordering::Release);
-    REGISTERED.store(false, Ordering::Release);
     FIRST_DISARMED.store(false, Ordering::Release);
 
     struct ReclaimWitness;
@@ -526,6 +528,8 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
     };
     // The timer owner is another CPU: the spinning hard callback must not
     // block this task's cancel-and-close stage.
+    let timer_handle = Arc::new(OnceLock::<HardKernelTimerHandle>::new());
+    let publisher = Arc::clone(&timer_handle);
     let owner = ax_std::os::arceos::thread::builder(String::from("stream-timer-owner"))
         .affinity(single_cpu(1))
         .spawn(move || {
@@ -534,8 +538,9 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
                 callback,
             )
             .expect("the in-flight timer must register");
-            let _ = TIMER_HANDLE.set(handle);
-            REGISTERED.store(true, Ordering::Release);
+            publisher
+                .set(handle)
+                .expect("publish the timer handle once");
             // Arm the freezing stage strictly after the handle is published:
             // a freezing callback that preempts this CPU before the publish
             // would deadlock the stage below.
@@ -550,14 +555,14 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
         })
         .map_err(|_| "failed to spawn the timer owner")?;
     wait_until(
-        || REGISTERED.load(Ordering::Acquire),
+        || timer_handle.get().is_some(),
         "the in-flight timer must register",
     )?;
     wait_until(
         || CALLBACK_ACTIVE.load(Ordering::Acquire),
         "the hard callback must enter its in-flight stage",
     )?;
-    let handle = *TIMER_HANDLE
+    let handle = *timer_handle
         .get()
         .expect("the timer handle must be published");
     assert_eq!(
@@ -604,6 +609,5 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
     ));
     owner.join().map_err(|_| "timer owner must exit cleanly")?;
     set_current_thread_affinity(old_affinity).expect("test task affinity must be restored");
-    println!("task_stream_buffer: in-flight close and reclaim OK");
     Ok(())
 }
